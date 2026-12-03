@@ -1,6 +1,7 @@
 // read-photo: 写真を Gemini で読み、JSON で返す(Supabase の Edge Function)
 //   kind = "receipt"(既定): レシート → 店名・日付・合計・品名と値段
 //   kind = "coffee"        : コーヒー豆の袋・ラベル・メニュー → 豆の情報(産地・焙煎度など)
+//   kind = "card"          : ショップカード・看板など → 印字されている Instagram とホームページ
 // レシピ帳とカフェ帳の両方が、この1つを使う。
 //
 // なぜ中継が要るか: Gemini のキーをアプリ(公開ページ)に入れると、誰でも盗んで使えてしまう。
@@ -26,6 +27,8 @@ const RECEIPT_SCHEMA = {
     store: { type: "string", description: "店名(支店名つき)" },
     date: { type: "string", description: "買った日 YYYY-MM-DD。分からなければ空" },
     total: { type: "integer", description: "レシートの合計金額(円)。分からなければ0" },
+    instagram: { type: "string", description: "印字されている店のInstagramアカウント。無ければ空" },
+    website: { type: "string", description: "印字されている店のホームページのURL。無ければ空" },
     items: {
       type: "array",
       items: {
@@ -49,6 +52,8 @@ const RECEIPT_PROMPT = `日本のレシートの写真です。内容を読み�
   - name: 品名はレシートの表記のまま。読めない文字を推測で補わない。
   - price: その行の金額(円、整数)。同じ品を複数買って「単価×数量」の行なら、その行の合計金額。
   - 小計・合計・税・ポイント・クーポン・値引き・お預かり・お釣り・カードの行は items に入れない。
+- instagram: その店のInstagramアカウントが文字で印字されているときだけ。無ければ空文字。QRコードからは推測しない。
+- website: その店のホームページのURLが文字で印字されているときだけ。アンケート・ポイント・決済・レジ会社のURLは入れない。無ければ空文字。
 - 写真がレシートでない、または読めないときは items を空の配列にする。
 JSON以外の文章は返さないでください。`;
 
@@ -91,6 +96,23 @@ const COFFEE_PROMPT = `コーヒー豆の袋・ラベル・パッケージ・メ
   - roast_date: 焙煎日が読めたときだけ。
 - 写っていない項目は空文字にする。推測で補わない(写っていない産地や品種を書かない)。
 - 写真にコーヒー豆の情報が無いときは、beans を空の配列にする。
+JSON以外の文章は返さないでください。`;
+
+/* ---------- お店のリンク(ショップカードなど) ---------- */
+const CARD_SCHEMA = {
+  type: "object",
+  properties: {
+    instagram: { type: "array", items: { type: "string" }, description: "印字されているInstagramアカウント" },
+    website: { type: "array", items: { type: "string" }, description: "印字されているホームページのURL" },
+  },
+  required: ["instagram", "website"],
+};
+
+const CARD_PROMPT = `お店のショップカード・看板・チラシ・レシートなどの写真です。写真に文字で書かれているリンクだけを読み取って、JSONで返してください。
+- instagram: Instagramのアカウント名またはURL。Instagramのマークや「Instagram」の文字のそばにある @名前 など。
+- website: ホームページのURL。
+- 書かれている文字をそのまま写す。読めない文字を推測で補わない。店名からアカウント名やURLを作らない。QRコードからは推測しない。
+- 無ければ空の配列にする。
 JSON以外の文章は返さないでください。`;
 
 /* ---------- 共通 ---------- */
@@ -171,6 +193,23 @@ async function askGenerateContent(prompt: string, schema: unknown, image: string
 const str = (v: unknown, n: number) => String(v ?? "").trim().slice(0, n);
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
+// 読み取った文字を、開ける形のURLにそろえる。形がおかしいものは捨てる
+function instaUrl(v: unknown): string {
+  const t = str(v, 200);
+  const m = t.match(/instagram\.com\/([A-Za-z0-9._]{2,30})/i) ?? t.match(/^[@＠]?([A-Za-z0-9._]{2,30})$/);
+  if (!m || /^(p|reel|reels|stories|explore|tv|accounts)$/i.test(m[1]) || !/[A-Za-z]/.test(m[1])) return "";
+  return `https://www.instagram.com/${m[1]}/`;
+}
+function webUrl(v: unknown): string {
+  let t = str(v, 200);
+  if (!t || /\s/.test(t) || t.includes("@")) return "";
+  if (!/^https?:\/\//i.test(t)) t = "https://" + t;
+  try {
+    const u = new URL(t);
+    return /\.[a-z]{2,}$/i.test(u.hostname) && !/(^|\.)instagram\.com$/i.test(u.hostname) ? u.href : "";
+  } catch { return ""; }
+}
+
 function cleanReceipt(o: Record<string, unknown>) {
   const items = (o.items as Array<Record<string, unknown>>)
     .map((i) => ({ name: str(i?.name, 60), price: Math.round(Number(i?.price)) }))
@@ -178,7 +217,7 @@ function cleanReceipt(o: Record<string, unknown>) {
     .slice(0, 80);
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(o.date ?? "")) ? String(o.date) : "";
   const total = Number.isFinite(Number(o.total)) && Number(o.total) > 0 ? Math.round(Number(o.total)) : 0;
-  return { store: str(o.store, 40), date, total, items };
+  return { store: str(o.store, 40), date, total, items, instagram: instaUrl(o.instagram), website: webUrl(o.website) };
 }
 
 function cleanCoffee(o: Record<string, unknown>) {
@@ -199,9 +238,15 @@ function cleanCoffee(o: Record<string, unknown>) {
   return { beans };
 }
 
+function cleanCard(o: Record<string, unknown>) {
+  const uniq = (a: string[]) => [...new Set(a.filter(Boolean))].slice(0, 5);
+  return { instagram: uniq(arr(o.instagram).map(instaUrl)), website: uniq(arr(o.website).map(webUrl)) };
+}
+
 const KINDS: Record<string, { prompt: string; schema: unknown; key: string; clean: (o: Record<string, unknown>) => unknown }> = {
   receipt: { prompt: RECEIPT_PROMPT, schema: RECEIPT_SCHEMA, key: "items", clean: cleanReceipt },
   coffee: { prompt: COFFEE_PROMPT, schema: COFFEE_SCHEMA, key: "beans", clean: cleanCoffee },
+  card: { prompt: CARD_PROMPT, schema: CARD_SCHEMA, key: "instagram", clean: cleanCard },
 };
 
 Deno.serve(async (req) => {
