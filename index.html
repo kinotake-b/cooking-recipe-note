@@ -863,7 +863,7 @@ let photo = "";
 let filter = "all";
 let view = "list";
 
-/* ブラウザの保存場所(localStorage)の使用量.上限はおよそ5MBで,同じサイトにあるカフェ帳と分け合っている.
+/* ブラウザの保存場所(localStorage)の使用量.上限はおよそ5MBで,同じサイトにあるCafe Noteと分け合っている.
    写真は文字に直して入れているので,使用量の大半は写真になる */
 const STORE_LIMIT = 5e6;
 function storageRatio() {
@@ -876,7 +876,7 @@ function updateStorage() {
   if (!el) return;
   const r = storageRatio(), pct = Math.min(100, Math.round(r * 100));
   el.innerHTML = `<div class="meter" style="margin:12px 0 4px"><i style="width:${pct}%${r > 0.8 ? ";background:#b3261e" : ""}"></i></div>
-    <div class="sm">保存容量:約${(r * STORE_LIMIT / 1e6).toFixed(1)}MB / 5MB(${pct}%・目安・カフェ帳と共有)．${r > 0.8 ? "残りが少なくなっています．書き出してから，古いレシピの写真を消すと空きます．" : "大半は写真です．"}</div>`;
+    <div class="sm">保存容量:約${(r * STORE_LIMIT / 1e6).toFixed(1)}MB / 5MB(${pct}%・目安・Cafe Noteと共有)．${r > 0.8 ? "残りが少なくなっています．書き出してから，古いレシピの写真を消すと空きます．" : "大半は写真です．"}</div>`;
 }
 function persist() {
   try { localStorage.setItem(KEY, JSON.stringify(recipes)); if (window.Sync) Sync.changed(); updateStorage(); return true; }

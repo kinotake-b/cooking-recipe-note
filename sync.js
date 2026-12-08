@@ -1,4 +1,4 @@
-/* sync.js — Supabase で、レシピ帳とカフェ帳の記録を端末のあいだで同期する
+/* sync.js — Supabase で、レシピ帳と Cafe Noteの記録を端末のあいだで同期する
    ※ このファイルは cafe-app/ と recipe-app/ に「同じ内容」で置く。直したら両方に反映すること。
 
    考え方
@@ -17,7 +17,7 @@
   var SUPABASE_URL = 'https://rolzxkweqhoqgrheybpl.supabase.co';
   var SUPABASE_KEY = 'sb_publishable_c2OeVNgE3y_WolKC61fFrQ_g7h8CAMm';   // 公開用のキー(sb_publishable_…)。sb_secret_… や service_role は絶対に入れない
 
-  var AUTH_KEY = 'kinotake-sync-auth';       // ログイン情報。レシピ帳とカフェ帳で共有する(同じサイトなので)
+  var AUTH_KEY = 'kinotake-sync-auth';       // ログイン情報。レシピ帳と Cafe Noteで共有する(同じサイトなので)
   var CONF_KEY = 'kinotake-sync-config';     // テスト用: {url,key} を入れると上の値より優先する
 
   var cfg = null, st = null, SKEY = '';
@@ -316,9 +316,9 @@
         var b2 = mk('button', 'ログアウト', { class: 'btn', type: 'button' });
         b2.addEventListener('click', function () { if (confirm('ログアウトします。この端末の記録はそのまま残ります。')) signOut(); });
         row.appendChild(b1); row.appendChild(b2); el.appendChild(row);
-        el.appendChild(mk('p', 'レシピ帳とカフェ帳の記録が、同じアカウントで同期されます。', { class: 'sm' }));
+        el.appendChild(mk('p', 'レシピ帳と Cafe Noteの記録が、同じアカウントで同期されます。', { class: 'sm' }));
       } else {
-        el.appendChild(mk('p', 'ログインすると、iPhoneでもパソコンでも、記録が同じになります。同じメールアドレスで、レシピ帳とカフェ帳のどちらからでもログインできます。', { class: 'sm', style: 'margin-top:0' }));
+        el.appendChild(mk('p', 'ログインすると、iPhoneでもパソコンでも、記録が同じになります。同じメールアドレスで、レシピ帳と Cafe Noteのどちらからでもログインできます。', { class: 'sm', style: 'margin-top:0' }));
         var em = mk('input', '', { type: 'email', autocomplete: 'email', placeholder: 'メールアドレス', 'aria-label': 'メールアドレス', style: 'margin-bottom:8px' });
         em.value = form.email; em.addEventListener('input', function () { form.email = em.value; });
         var pw = mk('input', '', { type: 'password', autocomplete: 'current-password', placeholder: 'パスワード(6文字以上)', 'aria-label': 'パスワード' });
