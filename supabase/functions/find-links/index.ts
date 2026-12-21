@@ -4,7 +4,7 @@
 //
 // なぜ中継が要るか: アプリ(ブラウザ)からは、よそのサイトの中身を読めないため。
 //
-// 必要な Secrets: ALLOWED_EMAILS(read-photo と同じものがそのまま使える)
+// 必要な Secrets: ALLOWED_EMAILS(read-photo と同じもの。ここに書いた人は回数の上限なし。他のログイン中の人は1日20回まで)
 // 関数の設定: 「Verify JWT」はオフにする(この関数の中で、ログイン中の本人かを自分で確かめるため)
 
 const ALLOWED = (Deno.env.get("ALLOWED_EMAILS") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -77,18 +77,42 @@ function pickInstagram(html: string): string[] {
   return [...found.values()].slice(0, 5);
 }
 
+// 本人(ALLOWED_EMAILS)以外は、1日の回数を数える。数えるのは Supabase の関数 use_quota(ログイン中の本人の権限で呼ぶ。秘密の鍵は使わない)
+// 返す: null=使ってよい / それ以外=止める理由(アプリの画面にそのまま出る)
+async function checkQuota(req: Request): Promise<{ status: number; error: string } | null> {
+  const auth = req.headers.get("authorization") ?? "";
+  const apikey = req.headers.get("apikey") ?? "";
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/use_quota`, {
+      method: "POST",
+      headers: { Authorization: auth, apikey, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_fn: "find-links" }),
+    });
+    if (!r.ok) return { status: 500, error: "回数の確認ができませんでした(Supabase の SQL が実行済みか確かめてください)" };
+    const q = await r.json();
+    if (q && q.ok === true) return null;
+    if (q && q.reason === "all") return { status: 429, error: "今日は、みんなで使えるお店のリンク探しの回数がいっぱいになりました。明日(日本時間の0時すぎ)にまた使えます" };
+    return { status: 429, error: "今日はここまでです。お店のリンク探しは1日20回までです。明日(日本時間の0時すぎ)にまた使えます" };
+  } catch {
+    return { status: 500, error: "回数の確認ができませんでした" };
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(req) });
   if (req.method !== "POST") return json(req, 405, { error: "POSTで呼んでください" });
 
   const email = await userEmail(req);
   if (!email) return json(req, 401, { error: "ログインが必要です" });
-  if (!ALLOWED.includes(email)) return json(req, 403, { error: "このアカウントは使えません" });
 
   let body: { url?: string };
   try { body = await req.json(); } catch { return json(req, 400, { error: "送られた内容が読めません" }); }
   let url = safeUrl(String(body.url ?? "").slice(0, 500));
   if (!url) return json(req, 400, { error: "ホームページのURLが正しくありません" });
+  if (!ALLOWED.includes(email)) {
+    const q = await checkQuota(req);
+    if (q) return json(req, q.status, { error: q.error });
+  }
 
   try {
     const signal = AbortSignal.timeout(8000);

@@ -22,7 +22,7 @@
 
   var cfg = null, st = null, SKEY = '';
   var running = false, again = false, applying = false, pulled = false, timer = null;
-  var listeners = [], status = { kind: 'idle', text: '' }, form = { email: '', pw: '', msg: '', err: false, busy: false };
+  var listeners = [], status = { kind: 'idle', text: '' }, form = { email: '', pw: '', invite: '', msg: '', err: false, busy: false };
 
   /* ---------- 小さな道具 ---------- */
   function conf() {
@@ -72,6 +72,7 @@
     if (/rate limit|too many|security purposes/i.test(m)) return '短い間に試しすぎです。少し待ってからやり直してください';
     if (/not confirmed/i.test(m)) return 'メールの確認がまだです。届いた確認メールのリンクを開いてください';
     if (/valid email|invalid format|unable to validate email/i.test(m)) return 'メールアドレスの形式が正しくありません';
+    if (/招待コード/.test(m)) return m;
     if (/signups? not allowed|disabled/i.test(m)) return '新規登録が止まっています(Supabaseの設定)';
     return m || ('サーバーのエラー(' + code + ')');
   }
@@ -279,9 +280,12 @@
 
   function signIn(kind) {
     if (!form.email.trim() || !form.pw) { form.msg = 'メールアドレスとパスワードを入れてください'; form.err = true; return redraw(); }
+    if (kind === 'up' && !form.invite.trim()) { form.msg = '新規登録には、招待コードが要ります。教えてくれた人に聞いてください'; form.err = true; return redraw(); }
     form.busy = true; form.msg = ''; redraw();
     var path = kind === 'up' ? 'signup' : 'token?grant_type=password';
-    authFetch(path, { email: form.email.trim(), password: form.pw }).then(function (j) {
+    var body = { email: form.email.trim(), password: form.pw };
+    if (kind === 'up') body.data = { invite: form.invite.trim() };      // 登録の門番(Supabase の Before User Created フック)が、この招待コードを確かめる
+    authFetch(path, body).then(function (j) {
       form.busy = false;
       if (j.access_token) { setAuth(toSession(j)); form.pw = ''; form.msg = ''; setStatus('idle', ''); run(); }
       else { form.msg = '確認メールを送りました。メールのリンクを開いたあと、ここでログインしてください'; form.err = false; }
@@ -323,7 +327,10 @@
         em.value = form.email; em.addEventListener('input', function () { form.email = em.value; });
         var pw = mk('input', '', { type: 'password', autocomplete: 'current-password', placeholder: 'パスワード(6文字以上)', 'aria-label': 'パスワード' });
         pw.value = form.pw; pw.addEventListener('input', function () { form.pw = pw.value; });
-        el.appendChild(em); el.appendChild(pw);
+        var iv = mk('input', '', { type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: '招待コード(新規登録のときだけ)', 'aria-label': '招待コード', style: 'margin-top:8px' });
+        iv.value = form.invite; iv.addEventListener('input', function () { form.invite = iv.value; });
+        el.appendChild(em); el.appendChild(pw); el.appendChild(iv);
+        el.appendChild(mk('p', '新規登録は、招待コードを教えてもらった人だけができます(ログインには要りません)。写真の読み取りは、1人1日10回までです。無料の枠では、送った写真を Google が製品の改善に使うことがあります。', { class: 'sm', style: 'margin:8px 0 0' }));
         if (form.msg) el.appendChild(mk('p', form.msg, { class: 'sm', style: 'margin:8px 0 0;color:' + (form.err ? '#b3261e' : 'inherit') }));
         var r2 = mk('div', '', { class: 'row' });
         var l1 = mk('button', 'ログイン', { class: 'btn primary', type: 'button' }); l1.disabled = form.busy;

@@ -9,7 +9,8 @@
 //
 // 必要な Secrets(Supabase → Edge Functions → Secrets):
 //   GEMINI_API_KEY  … Google AI Studio で作ったキー
-//   ALLOWED_EMAILS  … 使ってよい人のメールアドレス(カンマ区切り)。ここに無い人は呼べない
+//   ALLOWED_EMAILS  … 回数の上限なしで使える人(本人)のメールアドレス(カンマ区切り)。ここに無い人も、ログインしていれば呼べるが、
+//                     1日の回数に上限がある(1人10回・友達全員で200回。SQL の use_quota で数える)
 //   GEMINI_MODEL    … (任意)モデル名。無ければ下の既定値。古くなったらここだけ変える
 //
 // 関数の設定: 「Verify JWT」はオフにする(この関数の中で、ログイン中の本人かを自分で確かめるため)
@@ -249,13 +250,33 @@ const KINDS: Record<string, { prompt: string; schema: unknown; key: string; clea
   card: { prompt: CARD_PROMPT, schema: CARD_SCHEMA, key: "instagram", clean: cleanCard },
 };
 
+// 本人(ALLOWED_EMAILS)以外は、1日の回数を数える。数えるのは Supabase の関数 use_quota(ログイン中の本人の権限で呼ぶ。秘密の鍵は使わない)
+// 返す: null=使ってよい / それ以外=止める理由(アプリの画面にそのまま出る)
+async function checkQuota(req: Request): Promise<{ status: number; error: string } | null> {
+  const auth = req.headers.get("authorization") ?? "";
+  const apikey = req.headers.get("apikey") ?? "";
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/use_quota`, {
+      method: "POST",
+      headers: { Authorization: auth, apikey, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_fn: "read-photo" }),
+    });
+    if (!r.ok) return { status: 500, error: "回数の確認ができませんでした(Supabase の SQL が実行済みか確かめてください)" };
+    const q = await r.json();
+    if (q && q.ok === true) return null;
+    if (q && q.reason === "all") return { status: 429, error: "今日は、みんなで使える写真の読み取りの回数がいっぱいになりました。明日(日本時間の0時すぎ)にまた使えます" };
+    return { status: 429, error: "今日はここまでです。写真の読み取りは1日10回までです。明日(日本時間の0時すぎ)にまた使えます" };
+  } catch {
+    return { status: 500, error: "回数の確認ができませんでした" };
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors(req) });
   if (req.method !== "POST") return json(req, 405, { error: "POSTで呼んでください" });
 
   const email = await userEmail(req);
   if (!email) return json(req, 401, { error: "ログインが必要です" });
-  if (!ALLOWED.includes(email)) return json(req, 403, { error: "このアカウントは使えません" });
   if (!GEMINI_API_KEY) return json(req, 500, { error: "Geminiのキーが設定されていません(Supabaseの Secrets)" });
 
   let body: { image?: string; mime?: string; kind?: string };
@@ -266,6 +287,10 @@ Deno.serve(async (req) => {
   if (!spec) return json(req, 400, { error: "kind が正しくありません" });
   if (!image) return json(req, 400, { error: "写真がありません" });
   if (image.length > MAX_BASE64) return json(req, 413, { error: "写真が大きすぎます" });
+  if (!ALLOWED.includes(email)) {
+    const q = await checkQuota(req);
+    if (q) return json(req, q.status, { error: q.error });
+  }
 
   // 新しい方式(Interactions API)→ だめなら従来の方式(generateContent)
   const tried: string[] = [];
