@@ -7,6 +7,8 @@
    - 消した記録は deleted=true の印を付けて残し(中身は消さない)、別の端末にも「消した」を伝える。
    - どの記録が変わったかは、中身の指紋(ハッシュ)を前回と比べて見つける。
      だから、アプリ側の編集処理は直さず、保存のあとで Sync.changed() を呼ぶだけでよい。
+   - 端末の記録が「どのアカウントのものか」を覚えておく(st.uid)。別のアカウントでログインしたら、
+     混ざらないように同期を止め、端末の記録を入れかえるかを同期の欄で選んでもらう。
    - ログインは「メール+パスワード」。メールのリンク方式は、iPhoneのホーム画面アプリだと
      リンクがSafariで開いてしまい、アプリに戻ってこられないため使わない。 */
 (function () {
@@ -22,6 +24,7 @@
 
   var cfg = null, st = null, SKEY = '';
   var running = false, again = false, applying = false, pulled = false, timer = null;
+  var runUid = null, stranger = false;       // runUid: いま同期しているアカウント / stranger: 端末の記録が、ログイン中の人のものではない
   var listeners = [], status = { kind: 'idle', text: '' }, form = { email: '', pw: '', invite: '', msg: '', err: false, busy: false };
 
   /* ---------- 小さな道具 ---------- */
@@ -51,8 +54,10 @@
   /* ---------- 状態(端末の中に保存) ---------- */
   function loadState() {
     try { var s = JSON.parse(localStorage.getItem(SKEY)); if (s && s.u) return s; } catch (e) { /* 何もしない */ }
-    return { u: {}, h: {}, del: {}, known: [], mu: 0, mh: null, last: 0 };
+    return freshState();
   }
+  /* uid: 記録の持ち主 / hint: その人のメールの頭だけ(画面に出す目印) / sent: ここまでの変更はクラウドに届いている */
+  function freshState() { return { u: {}, h: {}, del: {}, known: [], mu: 0, mh: null, last: 0, sent: 0, uid: null, hint: '' }; }
   function saveState() { try { localStorage.setItem(SKEY, JSON.stringify(st)); } catch (e) { /* 何もしない */ } }
   function setStatus(kind, text) { status = { kind: kind, text: text }; listeners.forEach(function (f) { try { f(); } catch (e) { /* 何もしない */ } }); }
 
@@ -107,20 +112,53 @@
   function rest(method, path, body, headers) {
     var c = conf();
     return token().then(function (a) {
+      sameAccount();
       var h = { apikey: c.key, Authorization: 'Bearer ' + a.access_token };
       if (body !== undefined) h['Content-Type'] = 'application/json';
       for (var k in headers) if (headers.hasOwnProperty(k)) h[k] = headers[k];
       return fetch(c.url + '/rest/v1/' + path, { method: method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) })
         .catch(function () { var e = new Error('通信できませんでした'); e.net = true; throw e; });
     }).then(function (r) {
+      sameAccount();
       if (!r.ok) {
         return r.text().then(function (t) {
           var e = new Error(r.status === 401 ? 'ログインの有効期限が切れました。もう一度ログインしてください' : (/42P01|does not exist|schema cache/i.test(t) ? '表がまだ作られていません(SQLを実行してください)' : 'サーバーのエラー(' + r.status + ')'));
           e.status = r.status; if (r.status === 401) { setAuth(null); e.expired = true; } throw e;
         });
       }
-      return r.text().then(function (t) { return t ? JSON.parse(t) : null; });
+      return r.text().then(function (t) { sameAccount(); return t ? JSON.parse(t) : null; });
     });
+  }
+
+  /* ---------- 記録の持ち主 ---------- */
+  function own(a) { st.uid = a.user.id; st.hint = String(a.user.email || '').replace(/^(.{0,2})[^@]*/, '$1…'); saveState(); }
+  /* 同じアプリを別のタブでも開いていて、そちらで記録が入れかわったら、古い中身を書き戻さないように開き直す */
+  function replacedElsewhere() {
+    var o = null;
+    try { o = JSON.parse(localStorage.getItem(SKEY)); } catch (e) { /* 何もしない */ }
+    if (!o || !o.uid || !st.uid || o.uid === st.uid) return false;
+    clearTimeout(timer); applying = true; location.reload(); return true;
+  }
+  function sameAccount() {                     // 同期の途中でログインし直されたら、そこで止める
+    var a = getAuth();
+    if (!a) throw new Error('NOAUTH');
+    if (a.user.id !== runUid) throw new Error('SWITCHED');
+  }
+  function unsent() { return cfg.getItems().filter(function (it) { return !st.sent || (st.u[it.id] || 0) > st.sent; }).length; }
+  function metaUnsent() { return !!(st.metaSent && st.metaSent !== hash(canon(cfg.getMeta()))); }   // タグ・食材庫など、記録以外の変更
+  /* 端末の記録を空にして、ログイン中のアカウントの記録を取り直す。
+     先に状態を空にする。逆の順だと、途中で止まったとき「全部消した」と前の人のクラウドに伝わってしまう */
+  function replaceWithMine() {
+    var a = getAuth(); if (!a) return;
+    var uid = st.uid, hint = st.hint;
+    clearTimeout(timer); applying = true;
+    try {
+      st = freshState(); st.uid = uid; st.hint = hint; saveState();
+      cfg.setItems([]); cfg.setMeta(null);
+    } finally { applying = false; }
+    own(a); stranger = false;
+    if (cfg.onApplied) { try { cfg.onApplied(); } catch (e) { /* 何もしない */ } }
+    run();
   }
 
   /* ---------- 変わった記録を見つける ---------- */
@@ -216,14 +254,22 @@
   function run() {
     if (!cfg || !configured() || !getAuth()) return Promise.resolve();
     if (running) { again = true; return Promise.resolve(); }
-    running = true; pulled = false; setStatus('busy', '同期中…');
-    var uid = getAuth().user.id;
+    if (replacedElsewhere()) return Promise.resolve();
+    var me = getAuth(), uid = me.user.id, upTo = 0;
+    stranger = !!(st.uid && st.uid !== uid);
+    if (stranger) { setStatus('other', ''); return Promise.resolve(); }
+    if (!st.uid && !st.last) own(me);          // 初めてのログイン: いま端末にある記録は、この人のもの
+    running = true; pulled = false; runUid = uid; setStatus('busy', '同期中…');
     return Promise.resolve().then(function () {
-      stamp();
+      stamp(); upTo = Date.now();
       return rest('GET', cfg.items + '?select=id,updated_at,deleted');
     }).then(function (rows) {
       var remote = {}, pull = [], push = [];
       (rows || []).forEach(function (r) { remote[r.id] = { t: Date.parse(r.updated_at), del: !!r.deleted }; });
+      if (!st.uid) {   // 持ち主を覚える前の版で同期した端末: 同期したはずの記録がクラウドに1件もなければ、別の人のもの
+        if (st.known.length && !st.known.some(function (id) { return remote[id]; })) { stranger = true; throw new Error('STRANGER'); }
+        own(me);
+      }
       Object.keys(remote).forEach(function (id) {
         var lt = Math.max(st.u[id] || 0, st.del[id] || 0);
         if (remote[id].t > lt) pull.push(id); else if (remote[id].t < lt) push.push(id);
@@ -232,13 +278,14 @@
       return pullItems(pull, remote).then(function () { return pushItems(push, uid); });
     }).then(function () { return syncMeta(uid); })
       .then(function () {
-        st.last = Date.now(); saveState();
+        st.last = Date.now(); st.sent = upTo; st.metaSent = st.mh; saveState();
         setStatus('ok', '同期済み ' + hhmm(st.last));
         if (pulled && cfg.onApplied) { try { cfg.onApplied(); } catch (e) { /* 何もしない */ } }
       })
       .catch(function (e) {
         saveState();
-        if (e && e.message === 'NOAUTH') setStatus('idle', '');
+        if (e && (e.message === 'NOAUTH' || e.message === 'SWITCHED')) setStatus('idle', '');
+        else if (e && e.message === 'STRANGER') setStatus('other', '');
         else setStatus('error', (e && e.net) ? '通信できませんでした。あとで自動でやり直します' : (e && e.message) || '同期できませんでした');
       })
       .then(function () { running = false; if (again) { again = false; return run(); } });
@@ -274,6 +321,7 @@
     cfg = c; SKEY = 'kinotake-sync-state-' + c.name; st = loadState();
     document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') run(); });
     window.addEventListener('online', run);
+    window.addEventListener('storage', function (e) { if (e.key === SKEY) replacedElsewhere(); });
     setInterval(function () { if (document.visibilityState === 'visible') run(); }, 60000);
     setTimeout(run, 800);
   }
@@ -292,7 +340,7 @@
       redraw();
     }).catch(function (e) { form.busy = false; form.msg = e.message; form.err = true; redraw(); });
   }
-  function signOut() { setAuth(null); setStatus('idle', ''); redraw(); }
+  function signOut() { setAuth(null); stranger = false; setStatus('idle', ''); redraw(); }
   function redraw() { listeners.forEach(function (f) { try { f(); } catch (e) { /* 何もしない */ } }); }
 
   /* ---------- 画面(同期の欄) ---------- */
@@ -303,6 +351,23 @@
     for (var k in props) if (props.hasOwnProperty(k)) { if (k === 'style') el.style.cssText = props[k]; else if (k === 'class') el.className = props[k]; else el.setAttribute(k, props[k]); }
     return el;
   }
+  /* 端末に別のアカウントの記録があるとき。選ぶまでは、送りも受け取りもしない */
+  function drawStranger(el) {
+    var n = cfg.getItems().length, left = unsent(), extra = metaUnsent();
+    var lost = left ? left + '件' : '記録以外の変更(タグなど)';
+    el.appendChild(mk('p', 'この端末には、別のアカウント' + (st.hint ? '(' + st.hint + ')' : '') + (n ? 'の記録が' + n + '件' : 'の設定が') + 'あります。混ざらないように、同期を止めています。', { style: 'margin:0 0 8px' }));
+    el.appendChild(mk('p', '「入れかえる」を押すと、この端末から消して、ログイン中のアカウントの記録を出します。', { class: 'sm', style: 'margin:0 0 8px' }));
+    el.appendChild(mk('p', left || extra ? (left ? 'そのうち' : '') + lost + 'は、まだ前のアカウントに届いていないかもしれません。残したいときは、ログアウトして前のアカウントでログインし、同期してから入れかえてください。'
+      : '前のアカウントの記録はクラウドに残っているので、この端末から消しても、そのアカウントでログインすればまた出ます。', { class: 'sm', style: 'margin:0' + (left || extra ? ';color:#b3261e' : '') }));
+    var row = mk('div', '', { class: 'row' });
+    var b1 = mk('button', '入れかえる', { class: 'btn line', type: 'button' });
+    b1.addEventListener('click', function () {
+      if (confirm(punct('この端末にある' + (n ? n + '件' : '設定') + 'を消して、ログイン中のアカウントの記録を出します。' + (left || extra ? '届いていない' + lost + 'は、元に戻せません。' : '') + 'よろしいですか?'))) replaceWithMine();
+    });
+    var b2 = mk('button', 'ログアウト', { class: 'btn', type: 'button' });
+    b2.addEventListener('click', signOut);
+    row.appendChild(b1); row.appendChild(b2); el.appendChild(row);
+  }
   function mountUI(el) {
     function draw() {
       el.textContent = '';
@@ -311,6 +376,7 @@
       var a = getAuth();
       if (a) {
         el.appendChild(mk('p', 'ログイン中: ' + (a.user.email || ''), { style: 'margin:0 0 4px;font-weight:600' }));
+        if (stranger) { drawStranger(el); return; }
         var sm = mk('p', status.text || (st && st.last ? '前回の同期 ' + hhmm(st.last) : ''), { class: 'sm', style: 'margin:0' });
         if (status.kind === 'error') sm.style.color = '#b3261e';
         el.appendChild(sm);
