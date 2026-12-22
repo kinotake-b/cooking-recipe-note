@@ -76,7 +76,7 @@
     if (/at least 6|weak|password should/i.test(m)) return 'パスワードは6文字以上にしてください';
     if (/rate limit|too many|security purposes/i.test(m)) return '短い間に試しすぎです。少し待ってからやり直してください';
     if (/not confirmed/i.test(m)) return 'メールの確認がまだです。届いた確認メールのリンクを開いてください';
-    if (/valid email|invalid format|unable to validate email/i.test(m)) return 'メールアドレスの形式が正しくありません';
+    if (/valid email|invalid format|unable to validate email|email address .* is invalid/i.test(m)) return 'メールアドレスの形式が正しくありません';
     if (/招待コード/.test(m)) return m;
     if (/signups? not allowed|disabled/i.test(m)) return '新規登録が止まっています(Supabaseの設定)';
     return m || ('サーバーのエラー(' + code + ')');
@@ -92,6 +92,10 @@
         });
       });
   }
+  function expired() {   // 有効期限切れ。ログアウトの画面に、理由を出しておく
+    var x = new Error('ログインの有効期限が切れました。もう一度ログインしてください'); x.expired = true; x.status = 401;
+    form.msg = x.message; form.err = true; setAuth(null); return x;
+  }
   var refreshing = null;
   function token() {
     var a = getAuth();
@@ -99,12 +103,19 @@
     if (a.expires_at - 60 > Date.now() / 1000) return Promise.resolve(a);
     if (refreshing) return refreshing;
     refreshing = authFetch('token?grant_type=refresh_token', { refresh_token: a.refresh_token })
-      .then(function (j) { var s = toSession(j); setAuth(s); refreshing = null; return s; })
+      .then(function (j) {
+        refreshing = null;
+        var s = toSession(j), cur = getAuth();
+        if (!cur || cur.refresh_token !== a.refresh_token) return cur || Promise.reject(new Error('NOAUTH'));   // 待っている間にログアウト・入り直しをした: 前のログインに戻さない
+        setAuth(s); return s;
+      })
       .catch(function (e) {
         refreshing = null;
         var cur = getAuth();                                   // 同じサイトのもう一方のアプリが先に更新していたら、それを使う
         if (cur && cur.refresh_token !== a.refresh_token && cur.expires_at - 60 > Date.now() / 1000) return cur;
-        if (!e.net) { setAuth(null); var x = new Error('ログインの有効期限が切れました。もう一度ログインしてください'); x.expired = true; throw x; }
+        if (!cur) throw new Error('NOAUTH');
+        // 断られたときだけログアウトにする(サーバーの一時的な不調や混雑では、ログインを残して、あとでやり直す)
+        if (cur.refresh_token === a.refresh_token && e.status >= 400 && e.status < 500 && e.status !== 429) throw expired();
         throw e;
       });
     return refreshing;
@@ -123,7 +134,7 @@
       if (!r.ok) {
         return r.text().then(function (t) {
           var e = new Error(r.status === 401 ? 'ログインの有効期限が切れました。もう一度ログインしてください' : (/42P01|does not exist|schema cache/i.test(t) ? '表がまだ作られていません(SQLを実行してください)' : 'サーバーのエラー(' + r.status + ')'));
-          e.status = r.status; try { e.code = JSON.parse(t).code; } catch (x) { /* 何もしない */ } if (r.status === 401) { setAuth(null); e.expired = true; } throw e;
+          e.status = r.status; try { e.code = JSON.parse(t).code; } catch (x) { /* 何もしない */ } if (r.status === 401) throw expired(); throw e;
         });
       }
       return r.text().then(function (t) { sameAccount(who); return t ? JSON.parse(t) : null; });
@@ -167,11 +178,11 @@
     items.forEach(function (it) {
       ids[it.id] = 1;
       var h = hash(canon(it));
-      if (st.h[it.id] !== h) { st.h[it.id] = h; st.u[it.id] = now; delete st.del[it.id]; }
+      if (st.h[it.id] !== h) { st.h[it.id] = h; st.u[it.id] = Math.max(now, (st.u[it.id] || st.del[it.id] || 0) + 1); delete st.del[it.id]; }   // 時計が進んだ端末の記録も、直したほうを新しくする
     });
     for (i = 0; i < st.known.length; i++) {
       var id = st.known[i];
-      if (!ids[id]) { st.del[id] = now; delete st.u[id]; delete st.h[id]; }   // 消えた記録
+      if (!ids[id]) { st.del[id] = Math.max(now, (st.u[id] || 0) + 1); delete st.u[id]; delete st.h[id]; }   // 消えた記録
     }
     st.known = Object.keys(ids);
     var mh = hash(canon(cfg.getMeta()));
@@ -183,18 +194,24 @@
   /* ---------- 同期の本体 ---------- */
   function pullItems(ids, remote) {
     if (!ids.length) return Promise.resolve();
-    var del = [], get = [], fetched = {};
-    ids.forEach(function (id) { (remote[id].del ? del : get).push(id); });
+    var del = [], get = [], fetched = {}, was = {};
+    function at(id) { return Math.max(st.u[id] || 0, st.del[id] || 0); }
+    ids.forEach(function (id) { (remote[id].del ? del : get).push(id); was[id] = at(id); });
     return seq(chunks(get, 20), function (ch) {
       var list = ch.map(function (id) { return encodeURIComponent('"' + id.replace(/"/g, '') + '"'); }).join(',');
       return rest('GET', cfg.items + '?select=id,data&id=in.(' + list + ')').then(function (rows) { (rows || []).forEach(function (r) { fetched[r.id] = r.data; }); });
     }).then(function () {
-      var items = cfg.getItems().slice(), idx = {};
+      // 受け取っている間に、この端末で直した・消した記録は、上書きしない(次の同期で、こちらの内容を送る)
+      var same = function (id) { return at(id) === was[id]; };
+      get = get.filter(same); del = del.filter(same);
+      var before = cfg.getItems(), items = before.slice(), idx = {}, ok;
       items.forEach(function (it, i) { idx[it.id] = i; });
       del.forEach(function (id) { if (id in idx) items[idx[id]] = null; });
       get.forEach(function (id) { var d = fetched[id]; if (!d) return; if (id in idx) items[idx[id]] = d; else items.push(d); });
       applying = true;
-      try { cfg.setItems(items.filter(Boolean)); } finally { applying = false; }
+      try { ok = cfg.setItems(items.filter(Boolean)); if (ok === false) cfg.setItems(before); } finally { applying = false; }
+      // 端末に入りきらなかった: 「受け取った」と覚えると、次に開いたとき「消した」とみなしてクラウドから消してしまう
+      if (ok === false) { var full = new Error('この端末の保存容量がいっぱいで、受け取れない記録があります。古い記録の写真を外してから、「今すぐ同期」を押してください'); full.full = true; throw full; }
       var now = cfg.getItems(), have = {};
       now.forEach(function (it) { have[it.id] = it; });
       get.forEach(function (id) { if (have[id]) { st.u[id] = remote[id].t; st.h[id] = hash(canon(have[id])); delete st.del[id]; } });
@@ -275,7 +292,9 @@
         if (remote[id].t > lt) pull.push(id); else if (remote[id].t < lt) push.push(id);
       });
       Object.keys(st.u).forEach(function (id) { if (!remote[id]) push.push(id); });
-      return pullItems(pull, remote).then(function () { return pushItems(push, uid); });
+      var full = null;
+      return pullItems(pull, remote).catch(function (e) { if (!e || !e.full) throw e; full = e; })   // 受け取れなくても、この端末の分は送る
+        .then(function () { return pushItems(push, uid); }).then(function () { if (full) throw full; });
     }).then(function () { return syncMeta(uid); })
       .then(function () {
         st.last = Date.now(); st.sent = upTo; st.metaSent = st.mh; saveState();
@@ -331,7 +350,7 @@
     cfg = c; SKEY = 'kinotake-sync-state-' + c.name; st = loadState();
     document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') run(); });
     window.addEventListener('online', run);
-    window.addEventListener('storage', function (e) { if (e.key === SKEY) replacedElsewhere(); });
+    window.addEventListener('storage', function (e) { if (e.key === SKEY && !replacedElsewhere() && !running) st = loadState(); });
     setInterval(function () { if (document.visibilityState === 'visible') run(); }, 60000);
     setTimeout(run, 800);
   }
@@ -342,7 +361,7 @@
     form.busy = true; form.msg = ''; redraw();
     var path = kind === 'up' ? 'signup' : 'token?grant_type=password';
     var body = { email: form.email.trim(), password: form.pw };
-    if (kind === 'up') body.data = { invite: form.invite.trim() };      // 登録の門番(Supabase の Before User Created フック)が、この招待コードを確かめる
+    if (kind === 'up') body.data = { invite: form.invite.normalize('NFKC').trim() };      // 登録の門番(Supabase の Before User Created フック)が、この招待コードを確かめる
     authFetch(path, body).then(function (j) {
       form.busy = false;
       if (j.access_token) { setAuth(toSession(j)); form.pw = ''; form.msg = ''; setStatus('idle', ''); run(); }
