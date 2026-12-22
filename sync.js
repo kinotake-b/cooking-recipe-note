@@ -109,24 +109,24 @@
       });
     return refreshing;
   }
-  function rest(method, path, body, headers) {
-    var c = conf();
+  function rest(method, path, body, headers, who) {   // who: どのアカウントとして送るか(省くと、いま同期している人)
+    var c = conf(); who = who || runUid;
     return token().then(function (a) {
-      sameAccount();
+      sameAccount(who);
       var h = { apikey: c.key, Authorization: 'Bearer ' + a.access_token };
       if (body !== undefined) h['Content-Type'] = 'application/json';
       for (var k in headers) if (headers.hasOwnProperty(k)) h[k] = headers[k];
       return fetch(c.url + '/rest/v1/' + path, { method: method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) })
         .catch(function () { var e = new Error('通信できませんでした'); e.net = true; throw e; });
     }).then(function (r) {
-      sameAccount();
+      sameAccount(who);
       if (!r.ok) {
         return r.text().then(function (t) {
           var e = new Error(r.status === 401 ? 'ログインの有効期限が切れました。もう一度ログインしてください' : (/42P01|does not exist|schema cache/i.test(t) ? '表がまだ作られていません(SQLを実行してください)' : 'サーバーのエラー(' + r.status + ')'));
-          e.status = r.status; if (r.status === 401) { setAuth(null); e.expired = true; } throw e;
+          e.status = r.status; try { e.code = JSON.parse(t).code; } catch (x) { /* 何もしない */ } if (r.status === 401) { setAuth(null); e.expired = true; } throw e;
         });
       }
-      return r.text().then(function (t) { sameAccount(); return t ? JSON.parse(t) : null; });
+      return r.text().then(function (t) { sameAccount(who); return t ? JSON.parse(t) : null; });
     });
   }
 
@@ -139,10 +139,10 @@
     if (!o || !o.uid || !st.uid || o.uid === st.uid) return false;
     clearTimeout(timer); applying = true; location.reload(); return true;
   }
-  function sameAccount() {                     // 同期の途中でログインし直されたら、そこで止める
+  function sameAccount(who) {                  // 同期の途中でログインし直されたら、そこで止める
     var a = getAuth();
     if (!a) throw new Error('NOAUTH');
-    if (a.user.id !== runUid) throw new Error('SWITCHED');
+    if (a.user.id !== who) throw new Error('SWITCHED');
   }
   function unsent() { return cfg.getItems().filter(function (it) { return !st.sent || (st.u[it.id] || 0) > st.sent; }).length; }
   function metaUnsent() { return !!(st.metaSent && st.metaSent !== hash(canon(cfg.getMeta()))); }   // タグ・食材庫など、記録以外の変更
@@ -308,6 +308,16 @@
       });
     });
   }
+  /* 表の読み書きを、ログイン中の人として頼む(グループの画面で使う)。途中でログインし直されたら、結果を渡さずに止める */
+  function account() {
+    var a = configured() && getAuth();
+    if (!a || stranger || (st && st.uid && st.uid !== a.user.id)) return null;   // 端末に別の人の記録がある間は、だれでもないことにする
+    return { id: a.user.id };
+  }
+  function api(method, path, body) {
+    var a = account();
+    return a ? rest(method, path, body, method === 'GET' || /^rpc\//.test(path) ? {} : { Prefer: (/[?&]on_conflict=/.test(path) ? 'resolution=merge-duplicates,' : '') + 'return=minimal' }, a.id) : Promise.reject(new Error('NOAUTH'));
+  }
   function isLoggedIn() { return configured() && !!getAuth(); }
 
   /* ---------- アプリから呼ぶもの ---------- */
@@ -409,5 +419,5 @@
     listeners.push(draw); draw();
   }
 
-  window.Sync = { init: init, changed: changed, run: run, mountUI: mountUI, callFn: callFn, isLoggedIn: isLoggedIn, punct: function (s) { return punct(s); } };
+  window.Sync = { init: init, changed: changed, run: run, mountUI: mountUI, callFn: callFn, isLoggedIn: isLoggedIn, account: account, owner: function () { return (st && st.uid) || null; }, api: api, onChange: function (f) { listeners.push(f); }, punct: function (s) { return punct(s); } };
 })();
